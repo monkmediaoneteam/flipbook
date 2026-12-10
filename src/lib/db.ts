@@ -45,6 +45,14 @@ const SCHEMA = [
      created_at   timestamptz NOT NULL DEFAULT now()
    )`,
   `CREATE INDEX IF NOT EXISTS chapters_book_idx ON chapters (book_id, number)`,
+  `CREATE TABLE IF NOT EXISTS settings (
+     key    text PRIMARY KEY,
+     value  text NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS login_attempts (
+     client        text NOT NULL,
+     attempted_at  timestamptz NOT NULL DEFAULT now()
+   )`,
   `CREATE TABLE IF NOT EXISTS chapter_chunks (
      chapter_id  uuid NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
      idx         integer NOT NULL,
@@ -70,14 +78,8 @@ export function ensureSchema() {
 }
 
 export async function query<T = Record<string, unknown>>(text: string, params: unknown[] = []): Promise<T[]> {
-  // TEMPORARY SAMPLE DATA FOR SCREENSHOTS
-  const fs = await import("node:fs");
-  const d = JSON.parse(fs.readFileSync("C:/Users/pranj/AppData/Local/Temp/claude/3b5b1804b1f19d7e/2e364f5e-461c-4908-acab-f39ce72f9fc0/scratchpad/sample.json", "utf8"));
-  let rows: any[];
-  if (text.includes("FROM chapter_chunks")) rows = [{ b64: fs.readFileSync("C:/Users/pranj/AppData/Local/Temp/claude/3b5b1804b1f19d7e/2e364f5e-461c-4908-acab-f39ce72f9fc0/scratchpad/sample.b64", "utf8") }];
-  else if (text.includes("FROM books b")) rows = text.includes("b.id = $1") ? d.books.filter((b: any) => b.id === params[0]) : d.books;
-  else rows = d.chapters.filter((c: any) => (text.includes("book_id = $1") ? c.book_id : c.id) === params[0]);
-  return rows as T[];
+  await ensureSchema();
+  return (await getClient().query(text, params)) as T[];
 }
 
 export type Book = {
@@ -86,8 +88,12 @@ export type Book = {
   subtitle: string;
   cover: string | null;
   sort_order: number;
-  chapter_count: number;
+  /** The book's PDF (a row in `chapters`), or null if no upload has completed. */
+  pdf_id: string | null;
   page_total: number;
+  page_width: number;
+  page_height: number;
+  file_size: number;
 };
 
 export type Chapter = {
@@ -107,27 +113,43 @@ export type Chapter = {
 const CHAPTER_COLS = `id, book_id, number, title, page_count, page_width, page_height,
   file_size::float8 AS file_size, chunk_count, thumbnail, status`;
 
-export async function listBooks(opts: { onlyWithChapters?: boolean } = {}) {
-  return query<Book>(
-    `SELECT b.id, b.title, b.subtitle, b.cover, b.sort_order,
-            (SELECT count(*)::int FROM chapters c WHERE c.book_id = b.id AND c.status = 'ready') AS chapter_count,
-            (SELECT COALESCE(sum(page_count), 0)::int FROM chapters c WHERE c.book_id = b.id AND c.status = 'ready') AS page_total
-       FROM books b
-      ${opts.onlyWithChapters ? `WHERE EXISTS (SELECT 1 FROM chapters c WHERE c.book_id = b.id AND c.status = 'ready')` : ""}
-      ORDER BY b.sort_order, b.created_at`,
-  );
+// One book is one PDF. It is stored as the book's first chapter row; the cover is the PDF's
+// first page unless an admin has chosen a different picture.
+const BOOK_SELECT = `
+  SELECT b.id, b.title, b.subtitle, COALESCE(b.cover, p.thumbnail) AS cover, b.sort_order,
+         p.id AS pdf_id, COALESCE(p.page_count, 0) AS page_total,
+         COALESCE(p.page_width, 595) AS page_width, COALESCE(p.page_height, 842) AS page_height,
+         COALESCE(p.file_size, 0)::float8 AS file_size
+    FROM books b
+    LEFT JOIN LATERAL (
+      SELECT id, page_count, page_width, page_height, file_size, thumbnail FROM chapters
+       WHERE book_id = b.id AND status = 'ready'
+       ORDER BY number, created_at LIMIT 1
+    ) p ON true`;
+
+export async function listBooks(opts: { readableOnly?: boolean } = {}) {
+  return query<Book>(`${BOOK_SELECT} ${opts.readableOnly ? "WHERE p.id IS NOT NULL" : ""} ORDER BY b.sort_order, b.created_at`);
 }
 
 export async function getBook(id: string) {
   if (!isUuid(id)) return null;
-  const rows = await query<Book>(
-    `SELECT b.id, b.title, b.subtitle, b.cover, b.sort_order,
-            (SELECT count(*)::int FROM chapters c WHERE c.book_id = b.id AND c.status = 'ready') AS chapter_count,
-            (SELECT COALESCE(sum(page_count), 0)::int FROM chapters c WHERE c.book_id = b.id AND c.status = 'ready') AS page_total
-       FROM books b WHERE b.id = $1`,
-    [id],
-  );
+  const rows = await query<Book>(`${BOOK_SELECT} WHERE b.id = $1`, [id]);
   return rows[0] ?? null;
+}
+
+/** The book on the projected screen: the admin's choice, else the first readable book. */
+export async function getDisplayBook() {
+  const books = await listBooks({ readableOnly: true });
+  const [chosen] = await query<{ value: string }>(`SELECT value FROM settings WHERE key = 'display_book'`);
+  return books.find((b) => b.id === chosen?.value) ?? books[0] ?? null;
+}
+
+export async function setDisplayBook(bookId: string) {
+  await query(
+    `INSERT INTO settings (key, value) VALUES ('display_book', $1)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    [bookId],
+  );
 }
 
 export async function listChapters(bookId: string, opts: { includeUploading?: boolean } = {}) {

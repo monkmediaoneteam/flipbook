@@ -24,7 +24,8 @@ export function adminRoute<C>(handler: (req: Request, ctx: C) => Promise<Respons
       return await handler(req, ctx);
     } catch (err) {
       console.error(err);
-      return error(err instanceof Error ? err.message : "Server error", 500);
+      // Details stay in the server log: messages can contain file paths, SQL or connection info.
+      return error("Something went wrong on the server. Please try again.", 500);
     }
   };
 }

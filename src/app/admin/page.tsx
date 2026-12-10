@@ -3,26 +3,17 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { imageUrlToDataUrl, inspectPdf } from "@/lib/pdf-client";
+import { imageUrlToDataUrl, inspectPdf, openPdf, renderPageToUrl } from "@/lib/pdf-client";
 import BrandMark from "@/components/BrandMark";
+import type { Book } from "@/lib/db";
 
-type Book = { id: string; title: string; subtitle: string; cover: string | null; chapter_count: number };
-type Chapter = {
-  id: string;
-  number: number;
-  title: string;
-  page_count: number;
-  file_size: number;
-  chunk_count: number;
-  thumbnail: string | null;
-  status: "uploading" | "ready";
-};
-type Pending = {
+type PdfDetails = { pageCount: number; pageWidth: number; pageHeight: number; thumbnail: string; cover: string };
+type Draft = {
   key: string;
   file: File;
   title: string;
-  number: number;
-  state: "queued" | "reading" | "uploading" | "done" | "error";
+  state: "reading" | "ready" | "uploading" | "error";
+  details?: PdfDetails;
   progress: number;
   message?: string;
 };
@@ -43,44 +34,88 @@ const jsonBody = (method: string, body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 });
 
+const isPdf = (file: File) => file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+const titleFromFile = (name: string) => name.replace(/\.pdf$/i, "").replace(/[_-]+/g, " ").trim();
+
 function formatSize(bytes: number) {
   return bytes > 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
 }
 
-async function fileToCover(file: File) {
+/** Page size, page count and the first page as the book's cover, all worked out from the PDF. */
+async function readPdf(file: File): Promise<PdfDetails> {
+  const details = await inspectPdf(file);
+  const pdf = await openPdf(new Uint8Array(await file.arrayBuffer()));
+  try {
+    const url = await renderPageToUrl(pdf, 1, 900);
+    const cover = await imageUrlToDataUrl(url, 900, 0.85);
+    URL.revokeObjectURL(url);
+    return { ...details, cover };
+  } finally {
+    pdf.loadingTask.destroy();
+  }
+}
+
+async function pictureToCover(file: File) {
   const url = URL.createObjectURL(file);
   try {
     return await imageUrlToDataUrl(url, 900, 0.85);
+  } catch {
+    throw new Error("This picture could not be opened. Try a JPG or PNG.");
   } finally {
     URL.revokeObjectURL(url);
   }
 }
 
+/** Creates the book and stores its PDF. A failed upload removes the half-made book. */
+async function publishBook(draft: Draft, onProgress: (fraction: number) => void) {
+  const { cover, ...info } = draft.details!;
+  let bookId: string | null = null;
+  try {
+    const { book } = await api<{ book: { id: string } }>("/api/admin/books", jsonBody("POST", { title: draft.title, cover }));
+    bookId = book.id;
+    const { chapter, chunkSize } = await api<{ chapter: { id: string; chunk_count: number }; chunkSize: number }>(
+      "/api/admin/chapters",
+      jsonBody("POST", { bookId, title: draft.title, number: 1, fileSize: draft.file.size, ...info }),
+    );
+    for (let i = 0; i < chapter.chunk_count; i++) {
+      const slice = draft.file.slice(i * chunkSize, (i + 1) * chunkSize);
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await api(`/api/admin/chapters/${chapter.id}/chunks/${i}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: slice,
+          });
+          break;
+        } catch (e) {
+          if (attempt >= 3) throw e;
+          await new Promise((r) => setTimeout(r, 1000 * attempt));
+        }
+      }
+      onProgress((i + 1) / chapter.chunk_count);
+    }
+    await api(`/api/admin/chapters/${chapter.id}/complete`, { method: "POST" });
+  } catch (e) {
+    if (bookId) await fetch(`/api/admin/books/${bookId}`, { method: "DELETE" }).catch(() => {});
+    throw e;
+  }
+}
+
 export default function AdminPage() {
   const router = useRouter();
-  const [books, setBooks] = useState<Book[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [chapters, setChapters] = useState<Chapter[]>([]);
+  const [books, setBooks] = useState<Book[] | null>(null);
+  const [displayId, setDisplayId] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [publishing, setPublishing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState<Pending[]>([]);
-  const [uploading, setUploading] = useState(false);
-
-  const selected = books.find((b) => b.id === selectedId) ?? null;
+  const [notice, setNotice] = useState<string | null>(null);
+  const queue = useRef(Promise.resolve()); // PDFs are read one at a time to spare memory
 
   const loadBooks = useCallback(async () => {
     try {
-      const { books } = await api<{ books: Book[] }>("/api/admin/books");
-      setBooks(books);
-      setSelectedId((cur) => (cur && books.some((b) => b.id === cur) ? cur : books[0]?.id ?? null));
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  }, []);
-
-  const loadChapters = useCallback(async (bookId: string) => {
-    try {
-      const { chapters } = await api<{ chapters: Chapter[] }>(`/api/admin/chapters?bookId=${bookId}`);
-      setChapters(chapters);
+      const data = await api<{ books: Book[]; displayId: string | null }>("/api/admin/books");
+      setBooks(data.books);
+      setDisplayId(data.displayId);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -90,104 +125,52 @@ export default function AdminPage() {
     loadBooks();
   }, [loadBooks]);
 
-  useEffect(() => {
-    setPending([]);
-    if (selectedId) loadChapters(selectedId);
-    else setChapters([]);
-  }, [selectedId, loadChapters]);
+  const updateDraft = (key: string, patch: Partial<Draft>) =>
+    setDrafts((cur) => cur.map((d) => (d.key === key ? { ...d, ...patch } : d)));
 
-  async function run(action: () => Promise<unknown>) {
-    setError(null);
-    try {
-      await action();
-    } catch (e) {
-      setError((e as Error).message);
+  function addFiles(files: FileList) {
+    const all = Array.from(files);
+    const pdfs = all.filter(isPdf);
+    setNotice(null);
+    setError(pdfs.length < all.length ? "Only PDF files can be added as books." : null);
+    for (const file of pdfs) {
+      const key = `${file.name}-${file.size}-${Math.random()}`;
+      setDrafts((cur) => [...cur, { key, file, title: titleFromFile(file.name), state: "reading", progress: 0 }]);
+      queue.current = queue.current.then(async () => {
+        try {
+          updateDraft(key, { details: await readPdf(file), state: "ready" });
+        } catch (e) {
+          console.warn("Could not read PDF", e); // the draft shows the message
+          updateDraft(key, { state: "error", message: "This PDF could not be opened. It may be damaged or password protected." });
+        }
+      });
     }
+  }
+
+  const publishable = drafts.filter((d) => d.details && d.title.trim() && (d.state === "ready" || d.state === "error"));
+
+  async function publishAll() {
+    setPublishing(true);
+    setError(null);
+    let published = 0;
+    for (const draft of publishable) {
+      updateDraft(draft.key, { state: "uploading", progress: 0, message: undefined });
+      try {
+        await publishBook(draft, (progress) => updateDraft(draft.key, { progress }));
+        setDrafts((cur) => cur.filter((d) => d.key !== draft.key));
+        published++;
+      } catch (e) {
+        updateDraft(draft.key, { state: "error", message: (e as Error).message });
+      }
+    }
+    await loadBooks();
+    setPublishing(false);
+    if (published) setNotice(`${published} ${published === 1 ? "book is" : "books are"} now in the library.`);
   }
 
   async function signOut() {
     await fetch("/api/admin/logout", { method: "POST" });
     router.replace("/admin/login");
-  }
-
-  // ---------- chapter uploads ----------
-  function addFiles(files: FileList | File[]) {
-    const pdfs = Array.from(files).filter((f) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"));
-    if (!pdfs.length) return;
-    pdfs.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    setPending((cur) => {
-      let next = Math.max(0, ...chapters.map((c) => c.number), ...cur.map((p) => p.number)) + 1;
-      return [
-        ...cur,
-        ...pdfs.map((file) => ({
-          key: `${file.name}-${file.size}-${Math.random()}`,
-          file,
-          title: file.name.replace(/\.pdf$/i, "").replace(/[_-]+/g, " ").trim(),
-          number: next++,
-          state: "queued" as const,
-          progress: 0,
-        })),
-      ];
-    });
-  }
-
-  const updatePending = (key: string, patch: Partial<Pending>) =>
-    setPending((cur) => cur.map((p) => (p.key === key ? { ...p, ...patch } : p)));
-
-  async function uploadOne(item: Pending, bookId: string) {
-    let chapterId: string | null = null;
-    try {
-      updatePending(item.key, { state: "reading", message: undefined });
-      const info = await inspectPdf(item.file);
-
-      updatePending(item.key, { state: "uploading", progress: 0 });
-      const { chapter, chunkSize } = await api<{ chapter: { id: string; chunk_count: number }; chunkSize: number }>(
-        "/api/admin/chapters",
-        jsonBody("POST", {
-          bookId,
-          title: item.title,
-          number: item.number,
-          fileSize: item.file.size,
-          ...info,
-        }),
-      );
-      chapterId = chapter.id;
-
-      for (let i = 0; i < chapter.chunk_count; i++) {
-        const slice = item.file.slice(i * chunkSize, (i + 1) * chunkSize);
-        let attempt = 0;
-        for (;;) {
-          try {
-            await api(`/api/admin/chapters/${chapter.id}/chunks/${i}`, {
-              method: "PUT",
-              headers: { "Content-Type": "application/octet-stream" },
-              body: slice,
-            });
-            break;
-          } catch (e) {
-            if (++attempt >= 3) throw e;
-            await new Promise((r) => setTimeout(r, 1000 * attempt));
-          }
-        }
-        updatePending(item.key, { progress: (i + 1) / chapter.chunk_count });
-      }
-      await api(`/api/admin/chapters/${chapter.id}/complete`, { method: "POST" });
-      updatePending(item.key, { state: "done", progress: 1 });
-    } catch (e) {
-      if (chapterId) await fetch(`/api/admin/chapters/${chapterId}`, { method: "DELETE" }).catch(() => {});
-      updatePending(item.key, { state: "error", message: (e as Error).message });
-    }
-  }
-
-  async function uploadAll() {
-    if (!selectedId) return;
-    setUploading(true);
-    for (const item of pending.filter((p) => p.state === "queued" || p.state === "error")) {
-      await uploadOne(item, selectedId);
-    }
-    setUploading(false);
-    await Promise.all([loadChapters(selectedId), loadBooks()]);
-    setPending((cur) => cur.filter((p) => p.state !== "done"));
   }
 
   return (
@@ -201,7 +184,7 @@ export default function AdminPage() {
         </div>
         <div className="admin-actions">
           <Link href="/" className="btn btn-secondary" target="_blank">
-            Open kiosk ↗
+            Open screen ↗
           </Link>
           <button className="btn btn-secondary" onClick={signOut}>
             Sign out
@@ -209,147 +192,82 @@ export default function AdminPage() {
         </div>
       </header>
 
-      {error && (
-        <p className="admin-error" role="alert">
-          {error} <button onClick={() => setError(null)}>×</button>
-        </p>
-      )}
+      <div className="admin-body">
+        {error && (
+          <p className="admin-error" role="alert">
+            {error}{" "}
+            <button onClick={() => setError(null)} aria-label="Dismiss">
+              ×
+            </button>
+          </p>
+        )}
+        {notice && (
+          <p className="admin-notice" role="status">
+            {notice}
+          </p>
+        )}
 
-      <div className="admin-columns">
-        <aside className="admin-card">
-          <h2>Books</h2>
-          <ul className="book-list">
-            {books.map((b) => (
-              <li key={b.id}>
-                <button className={b.id === selectedId ? "active" : ""} onClick={() => setSelectedId(b.id)}>
-                  <span>{b.title}</span>
-                  <small>{b.chapter_count} chapters</small>
-                </button>
-              </li>
-            ))}
-            {!books.length && <li className="muted">No books yet — create one below.</li>}
-          </ul>
-          <NewBookForm onCreate={(id) => run(async () => { await loadBooks(); setSelectedId(id); })} onError={setError} />
-        </aside>
-
-        <section className="admin-main">
-          {selected ? (
+        <section className="admin-card">
+          <h2>Add books</h2>
+          <DropZone onFiles={addFiles} disabled={publishing} />
+          {drafts.length > 0 && (
             <>
-              <BookEditor
-                key={selected.id}
-                book={selected}
-                onSaved={() => run(loadBooks)}
-                onDeleted={() => run(async () => { setSelectedId(null); await loadBooks(); })}
-                onError={setError}
-              />
-
-              <div className="admin-card">
-                <h2>Upload chapters</h2>
-                <DropZone onFiles={addFiles} disabled={uploading} />
-                {pending.length > 0 && (
-                  <>
-                    <table className="admin-table">
-                      <thead>
-                        <tr>
-                          <th>No.</th>
-                          <th>Chapter title</th>
-                          <th>File</th>
-                          <th>Status</th>
-                          <th />
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {pending.map((p) => (
-                          <tr key={p.key}>
-                            <td>
-                              <input
-                                type="number"
-                                className="num-input"
-                                value={p.number}
-                                disabled={p.state !== "queued" && p.state !== "error"}
-                                onChange={(e) => updatePending(p.key, { number: Number(e.target.value) })}
-                              />
-                            </td>
-                            <td>
-                              <input
-                                value={p.title}
-                                disabled={p.state !== "queued" && p.state !== "error"}
-                                onChange={(e) => updatePending(p.key, { title: e.target.value })}
-                              />
-                            </td>
-                            <td className="muted">
-                              {p.file.name} · {formatSize(p.file.size)}
-                            </td>
-                            <td>
-                              {p.state === "uploading" ? (
-                                <div className="bar"><div style={{ width: `${Math.round(p.progress * 100)}%` }} /></div>
-                              ) : p.state === "error" ? (
-                                <span className="admin-error-inline">{p.message}</span>
-                              ) : p.state === "reading" ? (
-                                "Reading PDF…"
-                              ) : p.state === "done" ? (
-                                "✓ Uploaded"
-                              ) : (
-                                "Ready"
-                              )}
-                            </td>
-                            <td>
-                              {(p.state === "queued" || p.state === "error") && !uploading && (
-                                <button className="link" onClick={() => setPending((cur) => cur.filter((x) => x.key !== p.key))}>
-                                  Remove
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                    <button
-                      className="btn"
-                      onClick={uploadAll}
-                      disabled={uploading || !pending.some((p) => p.state === "queued" || p.state === "error")}
-                    >
-                      {uploading ? "Uploading…" : `Upload ${pending.filter((p) => p.state === "queued" || p.state === "error").length} chapter(s)`}
-                    </button>
-                  </>
-                )}
-              </div>
-
-              <div className="admin-card">
-                <h2>Chapters</h2>
-                {chapters.length === 0 ? (
-                  <p className="muted">No chapters uploaded yet.</p>
-                ) : (
-                  <table className="admin-table">
-                    <thead>
-                      <tr>
-                        <th>No.</th>
-                        <th />
-                        <th>Title</th>
-                        <th>Pages</th>
-                        <th>Size</th>
-                        <th />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {chapters.map((c) => (
-                        <ChapterRow
-                          key={c.id}
-                          chapter={c}
-                          onChanged={() => run(() => loadChapters(selected.id))}
-                          onDeleted={() => run(async () => { await loadChapters(selected.id); await loadBooks(); })}
-                          onError={setError}
-                        />
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-              </div>
+              <ul className="draft-list">
+                {drafts.map((d) => (
+                  <li key={d.key} className="draft">
+                    <div className="draft-cover">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      {d.details ? <img src={d.details.cover} alt="Cover from the first page" /> : <span />}
+                    </div>
+                    <div className="draft-info">
+                      <label>
+                        Book title
+                        <input value={d.title} disabled={d.state === "uploading"} onChange={(e) => updateDraft(d.key, { title: e.target.value })} />
+                      </label>
+                      <p className="muted">
+                        {d.details ? `${d.details.pageCount} pages · ` : ""}
+                        {formatSize(d.file.size)} · {d.file.name}
+                      </p>
+                      {d.state === "reading" && <p role="status">Reading the PDF…</p>}
+                      {d.state === "uploading" && (
+                        <div className="bar" role="progressbar" aria-valuenow={Math.round(d.progress * 100)}>
+                          <div style={{ width: `${Math.round(d.progress * 100)}%` }} />
+                        </div>
+                      )}
+                      {d.message && (
+                        <p className="admin-error-inline" role="alert">
+                          {d.message}
+                        </p>
+                      )}
+                    </div>
+                    {!publishing && (
+                      <button className="link" onClick={() => setDrafts((cur) => cur.filter((x) => x.key !== d.key))}>
+                        Remove
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              <button className="btn" onClick={publishAll} disabled={publishing || !publishable.length}>
+                {publishing ? "Publishing…" : publishable.length > 1 ? `Publish ${publishable.length} books` : "Publish book"}
+              </button>
             </>
+          )}
+        </section>
+
+        <section className="admin-card">
+          <h2>Your books{books?.length ? ` (${books.length})` : ""}</h2>
+          <p className="muted section-hint">The projected screen shows one book. A change appears there within a few seconds.</p>
+          {books === null ? (
+            <p className="muted">Loading…</p>
+          ) : books.length === 0 ? (
+            <p className="muted">No books yet. Add a PDF above.</p>
           ) : (
-            <div className="admin-card">
-              <p className="muted">Create a book to start uploading chapters.</p>
-            </div>
+            <ul className="book-grid">
+              {books.map((book) => (
+                <BookCard key={`${book.id}-${book.title}`} book={book} onScreen={book.id === displayId} onChanged={loadBooks} onError={setError} />
+              ))}
+            </ul>
           )}
         </section>
       </div>
@@ -373,12 +291,11 @@ function DropZone({ onFiles, disabled }: { onFiles(files: FileList): void; disab
         setOver(false);
         if (!disabled) onFiles(e.dataTransfer.files);
       }}
-      onClick={() => !disabled && input.current?.click()}
     >
-      <p>
-        <strong>Drop chapter PDFs here</strong> or click to choose files.
-      </p>
-      <p className="muted">One PDF per chapter. Select several at once — they are numbered in file-name order.</p>
+      <button type="button" className="btn" disabled={disabled} onClick={() => input.current?.click()}>
+        Choose PDF books
+      </button>
+      <p className="muted">or drop them here. One PDF is one book, and its first page becomes the cover.</p>
       <input
         ref={input}
         type="file"
@@ -394,212 +311,78 @@ function DropZone({ onFiles, disabled }: { onFiles(files: FileList): void; disab
   );
 }
 
-function NewBookForm({ onCreate, onError }: { onCreate(id: string): void; onError(msg: string): void }) {
-  const [title, setTitle] = useState("");
-  const [subtitle, setSubtitle] = useState("");
-  const [cover, setCover] = useState<File | null>(null);
-  const [busy, setBusy] = useState(false);
+type BookCardProps = { book: Book; onScreen: boolean; onChanged(): void; onError(msg: string): void };
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const { book } = await api<{ book: { id: string } }>(
-        "/api/admin/books",
-        jsonBody("POST", { title, subtitle, cover: cover ? await fileToCover(cover) : null }),
-      );
-      setTitle("");
-      setSubtitle("");
-      setCover(null);
-      (e.target as HTMLFormElement).reset();
-      onCreate(book.id);
-    } catch (err) {
-      onError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <form className="stack" onSubmit={submit}>
-      <h3>New book</h3>
-      <input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} required />
-      <input placeholder="Subtitle (optional)" value={subtitle} onChange={(e) => setSubtitle(e.target.value)} />
-      <label className="muted">
-        Cover image (optional, portrait)
-        <input type="file" accept="image/*" onChange={(e) => setCover(e.target.files?.[0] ?? null)} />
-      </label>
-      <button className="btn" disabled={busy}>
-        {busy ? "Creating…" : "Create book"}
-      </button>
-    </form>
-  );
-}
-
-function BookEditor({
-  book,
-  onSaved,
-  onDeleted,
-  onError,
-}: {
-  book: Book;
-  onSaved(): void;
-  onDeleted(): void;
-  onError(msg: string): void;
-}) {
+function BookCard({ book, onScreen, onChanged, onError }: BookCardProps) {
   const [title, setTitle] = useState(book.title);
-  const [subtitle, setSubtitle] = useState(book.subtitle);
-  const [busy, setBusy] = useState(false);
+  const cover = useRef<HTMLInputElement>(null);
 
-  async function save(patch: Record<string, unknown>) {
-    setBusy(true);
+  async function run(action: () => Promise<unknown>) {
     try {
-      await api(`/api/admin/books/${book.id}`, jsonBody("PATCH", patch));
-      onSaved();
-    } catch (err) {
-      onError((err as Error).message);
-    } finally {
-      setBusy(false);
+      await action();
+      onChanged();
+    } catch (e) {
+      onError((e as Error).message);
     }
   }
 
-  async function remove() {
-    if (!confirm(`Delete "${book.title}" and all of its chapters? This cannot be undone.`)) return;
-    try {
-      await api(`/api/admin/books/${book.id}`, { method: "DELETE" });
-      onDeleted();
-    } catch (err) {
-      onError((err as Error).message);
-    }
-  }
+  const changed = title.trim() !== book.title && title.trim() !== "";
 
   return (
-    <div className="admin-card book-editor">
-      <div className="book-editor-cover">
-        {book.cover ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img src={book.cover} alt="" />
-        ) : (
-          <span className="muted">No cover</span>
-        )}
-        <label className="link">
-          {book.cover ? "Replace cover" : "Add cover"}
-          <input
-            type="file"
-            accept="image/*"
-            hidden
-            onChange={async (e) => {
-              const f = e.target.files?.[0];
-              if (f) save({ cover: await fileToCover(f) });
-            }}
-          />
-        </label>
-        {book.cover && (
-          <button className="link" onClick={() => save({ cover: null })}>
-            Remove cover
-          </button>
-        )}
+    <li className="book-card">
+      <div className="book-card-cover">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        {book.cover ? <img src={book.cover} alt="" /> : <span className="muted">No cover</span>}
       </div>
       <form
-        className="stack grow"
         onSubmit={(e) => {
           e.preventDefault();
-          save({ title, subtitle });
+          if (changed) run(() => api(`/api/admin/books/${book.id}`, jsonBody("PATCH", { title })));
         }}
       >
-        <label>
-          Title
-          <input value={title} onChange={(e) => setTitle(e.target.value)} required />
-        </label>
-        <label>
-          Subtitle
-          <input value={subtitle} onChange={(e) => setSubtitle(e.target.value)} />
-        </label>
-        <div className="row">
-          <button className="btn" disabled={busy || (title === book.title && subtitle === book.subtitle)}>
-            Save
-          </button>
-          <Link className="btn btn-secondary" href={`/book/${book.id}`} target="_blank">
-            Preview ↗
-          </Link>
-          <span className="grow" />
-          <button type="button" className="btn btn-danger" onClick={remove}>
-            Delete book
-          </button>
-        </div>
+        <input aria-label="Book title" value={title} onChange={(e) => setTitle(e.target.value)} />
+        {changed && <button className="btn">Save title</button>}
       </form>
-    </div>
-  );
-}
-
-function ChapterRow({
-  chapter,
-  onChanged,
-  onDeleted,
-  onError,
-}: {
-  chapter: Chapter;
-  onChanged(): void;
-  onDeleted(): void;
-  onError(msg: string): void;
-}) {
-  const [title, setTitle] = useState(chapter.title);
-  const [number, setNumber] = useState(chapter.number);
-  const dirty = title !== chapter.title || number !== chapter.number;
-
-  async function save() {
-    try {
-      await api(`/api/admin/chapters/${chapter.id}`, jsonBody("PATCH", { title, number }));
-      onChanged();
-    } catch (err) {
-      onError((err as Error).message);
-    }
-  }
-
-  async function remove() {
-    if (!confirm(`Delete chapter "${chapter.title}"?`)) return;
-    try {
-      await api(`/api/admin/chapters/${chapter.id}`, { method: "DELETE" });
-      onDeleted();
-    } catch (err) {
-      onError((err as Error).message);
-    }
-  }
-
-  return (
-    <tr className={chapter.status !== "ready" ? "incomplete" : ""}>
-      <td>
-        <input type="number" className="num-input" value={number} onChange={(e) => setNumber(Number(e.target.value))} />
-      </td>
-      <td>
-        {chapter.thumbnail && (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img className="thumb" src={chapter.thumbnail} alt="" />
-        )}
-      </td>
-      <td>
-        <input value={title} onChange={(e) => setTitle(e.target.value)} />
-        {chapter.status !== "ready" && <small className="admin-error-inline">Upload incomplete — delete and re-upload</small>}
-      </td>
-      <td>{chapter.page_count}</td>
-      <td className="muted">{formatSize(chapter.file_size)}</td>
-      <td>
-        <div className="row">
-        {dirty && (
-          <button className="btn" onClick={save}>
-            Save
+      <p className="muted">{book.pdf_id ? `${book.page_total} pages · ${formatSize(book.file_size)}` : "No PDF. Delete this and add the book again."}</p>
+      {book.pdf_id &&
+        (onScreen ? (
+          <p className="on-screen">✓ On screen now</p>
+        ) : (
+          <button className="btn" onClick={() => run(() => api("/api/admin/display", jsonBody("PUT", { bookId: book.id })))}>
+            Show on screen
           </button>
-        )}
-        {chapter.status === "ready" && (
-          <Link className="btn btn-secondary" href={`/read/${chapter.id}`} target="_blank">
-            Open ↗
+        ))}
+      <div className="book-card-actions">
+        {book.pdf_id && (
+          <Link className="link" href={`/read/${book.pdf_id}`} target="_blank">
+            Preview
           </Link>
         )}
-        <button className="btn btn-danger" onClick={remove}>
+        <button className="link" onClick={() => cover.current?.click()}>
+          Change cover
+        </button>
+        <button
+          className="link danger"
+          onClick={() => {
+            if (confirm(`Delete "${book.title}"? This cannot be undone.`)) run(() => api(`/api/admin/books/${book.id}`, { method: "DELETE" }));
+          }}
+        >
           Delete
         </button>
-        </div>
-      </td>
-    </tr>
+        <input
+          ref={cover}
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          hidden
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (!file) return;
+            if (!file.type.startsWith("image/")) return onError("A cover must be a picture (JPG, PNG or WebP).");
+            run(async () => api(`/api/admin/books/${book.id}`, jsonBody("PATCH", { cover: await pictureToCover(file) })));
+          }}
+        />
+      </div>
+    </li>
   );
 }

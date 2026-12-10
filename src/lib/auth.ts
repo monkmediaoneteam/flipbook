@@ -1,11 +1,18 @@
-// Admin session: the cookie holds an HMAC of a fixed label keyed by the session secret,
-// so it can be verified statelessly (in the proxy and in route handlers) with Web Crypto.
+// Admin session: the cookie is "<expiry>.<HMAC>". The signature covers the expiry and the admin
+// credentials, so it can be checked statelessly (proxy and route handlers) with Web Crypto,
+// stops working when it expires, and is revoked by changing the email or password.
 export const ADMIN_COOKIE = "vg_admin";
-export const SESSION_MAX_AGE = 60 * 60 * 24 * 7;
+export const SESSION_MAX_AGE = 60 * 60 * 12;
+
+const normaliseEmail = (email: string) => email.trim().toLowerCase();
+
+/** The names of required settings that are missing (empty when sign-in is configured). */
+export function missingAuthSettings() {
+  return ["ADMIN_EMAIL", "ADMIN_PASSWORD"].filter((name) => !process.env[name]?.trim());
+}
 
 function secret() {
-  const s = process.env.SESSION_SECRET || (process.env.ADMIN_PASSWORD ? `vg:${process.env.ADMIN_PASSWORD}` : "");
-  return s;
+  return process.env.SESSION_SECRET || `vg:${process.env.ADMIN_PASSWORD}`;
 }
 
 async function hmac(key: string, message: string) {
@@ -22,18 +29,30 @@ function safeEqual(a: string, b: string) {
   return diff === 0;
 }
 
-export async function createSessionToken() {
-  return hmac(secret(), "conclave-library-admin:v1");
+function sign(expires: number) {
+  const who = JSON.stringify([normaliseEmail(process.env.ADMIN_EMAIL!), process.env.ADMIN_PASSWORD]);
+  return hmac(secret(), `conclave-library-admin:v2:${expires}:${who}`);
 }
 
-export async function isValidSessionToken(token: string | undefined) {
-  if (!token || !secret()) return false;
-  return safeEqual(token, await createSessionToken());
+export async function createSessionToken(now = Date.now()) {
+  const expires = Math.floor(now / 1000) + SESSION_MAX_AGE;
+  return `${expires}.${await sign(expires)}`;
 }
 
-export async function checkPassword(password: unknown) {
-  const expected = process.env.ADMIN_PASSWORD;
-  if (!expected || typeof password !== "string") return false;
-  // Compare digests so the comparison time does not depend on the password length.
-  return safeEqual(await hmac("pw", password), await hmac("pw", expected));
+export async function isValidSessionToken(token: string | undefined, now = Date.now()) {
+  if (!token || missingAuthSettings().length) return false;
+  const [expiresText, signature, extra] = token.split(".");
+  const expires = Number(expiresText);
+  if (extra !== undefined || !signature || !Number.isInteger(expires) || expires * 1000 <= now) return false;
+  return safeEqual(signature, await sign(expires));
+}
+
+export async function checkCredentials(email: unknown, password: unknown) {
+  if (missingAuthSettings().length || typeof email !== "string" || typeof password !== "string") return false;
+  // Compare digests so timing does not depend on length, and always check both fields.
+  const [emailOk, passwordOk] = await Promise.all([
+    hmac("email", normaliseEmail(email)).then(async (h) => safeEqual(h, await hmac("email", normaliseEmail(process.env.ADMIN_EMAIL!)))),
+    hmac("pw", password).then(async (h) => safeEqual(h, await hmac("pw", process.env.ADMIN_PASSWORD!))),
+  ]);
+  return emailOk && passwordOk;
 }

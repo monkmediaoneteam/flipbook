@@ -8,7 +8,8 @@ import { renderPageToUrl } from "@/lib/pdf-client";
 export type FlipBookHandle = {
   next(): void;
   prev(): void;
-  goTo(pageIndex: number): void;
+  /** Turns back to the cover. */
+  close(): void;
 };
 
 type Props = {
@@ -20,8 +21,7 @@ type Props = {
 };
 
 /**
- * Two-page spread with a realistic page-turn (StPageFlip). Touch and drag a page corner or
- * edge to turn it, swipe, or tap a page. StPageFlip moves and removes DOM nodes itself, so the
+ * Two-page spread with a realistic page-turn (StPageFlip), driven through the handle. StPageFlip moves and removes DOM nodes itself, so the
  * book is built imperatively inside a host element that React never re-renders.
  * Pages are rasterised lazily by pdf.js, nearest to the open spread first.
  */
@@ -48,12 +48,9 @@ const FlipBook = forwardRef<FlipBookHandle, Props>(function FlipBook(
   useImperativeHandle(ref, () => ({
     next: () => flipRef.current?.flipNext("bottom"),
     prev: () => flipRef.current?.flipPrev("bottom"),
-    goTo: (i) => {
+    close: () => {
       const pf = flipRef.current;
-      if (!pf) return;
-      pf.turnToPage(i);
-      centre(pf.getCurrentPageIndex());
-      onFlipRef.current(pf.getCurrentPageIndex());
+      if (pf && pf.getCurrentPageIndex() > 0) pf.flip(0, "bottom");
     },
   }));
 
@@ -126,10 +123,10 @@ const FlipBook = forwardRef<FlipBookHandle, Props>(function FlipBook(
         showCover: true, // first page opens on the right, like a real book
         mobileScrollSupport: false,
         clickEventForward: true,
-        useMouseEvents: true,
+        useMouseEvents: false, // gesture-controlled: no touch or mouse page turning
         swipeDistance: 30,
-        showPageCorners: true,
-        disableFlipByClick: false,
+        showPageCorners: false,
+        disableFlipByClick: true,
       });
       pf.loadFromHTML(pages);
       pf.on("flip", (e) => {

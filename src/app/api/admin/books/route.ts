@@ -1,9 +1,9 @@
 import { revalidatePath } from "next/cache";
-import { listBooks, query } from "@/lib/db";
+import { getDisplayBook, listBooks, query } from "@/lib/db";
 import { adminRoute, error, json } from "@/lib/api";
 import { cleanCover, cleanText } from "@/lib/validate";
 
-export const GET = adminRoute(async () => json({ books: await listBooks() }));
+export const GET = adminRoute(async () => json({ books: await listBooks(), displayId: (await getDisplayBook())?.id ?? null }));
 
 export const POST = adminRoute(async (req) => {
   const body = await req.json();

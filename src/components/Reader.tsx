@@ -1,28 +1,23 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import FlipBook, { type FlipBookHandle } from "./FlipBook";
 import { downloadChapter, openPdf } from "@/lib/pdf-client";
+import { HOLD_MS, HOLD_SLACK_PX, actionForDrag, actionForKey, createGestureGate, type GestureAction } from "@/lib/gestures";
 
-type ChapterInfo = {
+/** Seconds without a gesture before an open book closes for the next visitor (0 = never). */
+const IDLE_SECONDS = Number(process.env.NEXT_PUBLIC_IDLE_TIMEOUT_SECONDS ?? 180);
+
+/** On until the sensor is fitted. */
+const MOUSE_CONTROL = process.env.NEXT_PUBLIC_MOUSE_CONTROL !== "0";
+
+type PdfInfo = {
   id: string;
-  title: string;
-  number: number;
   pageCount: number;
   pageWidth: number;
   pageHeight: number;
   chunkCount: number;
-};
-type Sibling = { id: string; title: string } | null;
-
-type Props = {
-  chapter: ChapterInfo;
-  book: { id: string; title: string };
-  prev: Sibling;
-  next: Sibling;
 };
 
 /** Largest page size whose two-page spread fits the stage, keeping the PDF's aspect ratio. */
@@ -36,15 +31,11 @@ function fitSpread(stageW: number, stageH: number, aspect: number) {
   return { width: Math.floor(w), height: Math.floor(h) };
 }
 
-/** Which pages are visible for StPageFlip's current index (cover shown alone, then spreads). */
-function visiblePages(index: number, count: number) {
-  if (index <= 0) return [1];
-  const left = index % 2 === 1 ? index : index - 1;
-  return left + 1 < count ? [left + 1, left + 2] : [left + 1];
-}
-
-export default function Reader({ chapter, book, prev, next }: Props) {
-  const router = useRouter();
+/**
+ * The projected screen: only the book, as large as the screen allows. It is controlled by air
+ * gestures (see lib/gestures.ts), so there are no buttons, bars or pointer.
+ */
+export default function Reader({ pdfInfo, title }: { pdfInfo: PdfInfo; title: string }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const bookRef = useRef<FlipBookHandle>(null);
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
@@ -52,9 +43,8 @@ export default function Reader({ chapter, book, prev, next }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
-  const [aspect, setAspect] = useState(chapter.pageWidth / chapter.pageHeight);
+  const [aspect, setAspect] = useState(pdfInfo.pageWidth / pdfInfo.pageHeight);
   const [pageIndex, setPageIndex] = useState(0);
-  const [scrub, setScrub] = useState<number | null>(null);
 
   // Download + open the PDF.
   useEffect(() => {
@@ -64,7 +54,7 @@ export default function Reader({ chapter, book, prev, next }: Props) {
     setProgress(0);
     (async () => {
       try {
-        const bytes = await downloadChapter(chapter.id, chapter.chunkCount, setProgress, ctrl.signal);
+        const bytes = await downloadChapter(pdfInfo.id, pdfInfo.chunkCount, setProgress, ctrl.signal);
         doc = await openPdf(bytes);
         if (ctrl.signal.aborted) return;
         const first = await doc.getPage(1);
@@ -72,14 +62,14 @@ export default function Reader({ chapter, book, prev, next }: Props) {
         setAspect(vp.width / vp.height);
         setPdf(doc);
       } catch (err) {
-        if (!ctrl.signal.aborted) setError(err instanceof Error ? err.message : "Could not open this chapter");
+        if (!ctrl.signal.aborted) setError(err instanceof Error ? err.message : "Could not open this book");
       }
     })();
     return () => {
       ctrl.abort();
       doc?.loadingTask.destroy();
     };
-  }, [chapter.id, chapter.chunkCount, attempt]);
+  }, [pdfInfo.id, pdfInfo.chunkCount, attempt]);
 
   // Size the book to the stage (re-measured if the screen changes).
   useEffect(() => {
@@ -97,134 +87,111 @@ export default function Reader({ chapter, book, prev, next }: Props) {
     return () => ro.disconnect();
   }, [aspect]);
 
-  // Keyboard / presenter-remote support.
+  // Nobody can press "Try again" on a touch-free screen, so retry by itself.
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "ArrowRight" || e.key === "PageDown") bookRef.current?.next();
-      if (e.key === "ArrowLeft" || e.key === "PageUp") bookRef.current?.prev();
-      if (e.key === "Escape") router.push(`/book/${book.id}`);
+    if (!error) return;
+    const timer = window.setTimeout(() => setAttempt((a) => a + 1), 8000);
+    return () => window.clearTimeout(timer);
+  }, [error]);
+
+  // Sensor gestures, plus F (or a double-click) for the operator to enter full screen.
+  useEffect(() => {
+    const gate = createGestureGate();
+    let pending: number | undefined;
+    let idle: number | undefined;
+    const restartIdle = () => {
+      window.clearTimeout(idle);
+      if (IDLE_SECONDS > 0) idle = window.setTimeout(() => bookRef.current?.close(), IDLE_SECONDS * 1000);
     };
+    const fullScreen = () => {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else document.documentElement.requestFullscreen().catch(() => {});
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "f" || e.key === "F") return fullScreen();
+      const action = actionForKey(e.key);
+      if (!action) return;
+      e.preventDefault();
+      if (e.repeat) return; // a hand resting over the sensor is one gesture
+      perform(action);
+    };
+    const perform = (action: GestureAction) => {
+      restartIdle();
+      const wait = gate(action, performance.now());
+      if (wait === null) return;
+      window.clearTimeout(pending);
+      pending = window.setTimeout(() => bookRef.current?.[action](), wait);
+    };
+
+    // Mouse: drag = swipe, press and hold still = hand over the sensor.
+    let press: { x: number; y: number } | null = null;
+    let hold: number | undefined;
+    const release = () => {
+      window.clearTimeout(hold);
+      press = null;
+    };
+    const onDown = (e: PointerEvent) => {
+      if (e.pointerType !== "mouse" || e.button !== 0) return;
+      e.preventDefault(); // no text selection or image dragging
+      press = { x: e.clientX, y: e.clientY };
+      window.clearTimeout(hold);
+      hold = window.setTimeout(() => {
+        press = null; // the hold used up this press
+        perform("close");
+      }, HOLD_MS);
+    };
+    const onMove = (e: PointerEvent) => {
+      if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > HOLD_SLACK_PX) window.clearTimeout(hold);
+    };
+    const onUp = (e: PointerEvent) => {
+      const action = press && actionForDrag(e.clientX - press.x, e.clientY - press.y);
+      release();
+      if (action) perform(action);
+    };
+    const mouse = [["pointerdown", onDown], ["pointermove", onMove], ["pointerup", onUp], ["pointercancel", release], ["blur", release]] as const;
+    if (MOUSE_CONTROL) mouse.forEach(([type, fn]) => window.addEventListener(type, fn as EventListener));
+    restartIdle();
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [book.id, router]);
+    window.addEventListener("dblclick", fullScreen);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("dblclick", fullScreen);
+      mouse.forEach(([type, fn]) => window.removeEventListener(type, fn as EventListener));
+      release();
+      window.clearTimeout(pending);
+      window.clearTimeout(idle);
+    };
+  }, []);
 
   const onFlip = useCallback((i: number) => setPageIndex(i), []);
 
-  const total = pdf?.numPages ?? chapter.pageCount;
-  const visible = visiblePages(scrub ?? pageIndex, total);
-  const atStart = pageIndex <= 0;
-  const atEnd = visible[visible.length - 1] >= total;
-
   return (
-    <main className="reader">
-      <div className="reader-body">
-        <button
-          className="nav-arrow"
-          onClick={() => bookRef.current?.prev()}
-          disabled={!pdf || atStart}
-          aria-label="Previous page"
-        >
-          <svg viewBox="0 0 24 24" width="1em" height="1em" aria-hidden>
-            <path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
-
-        <div className="stage" ref={stageRef}>
-          {error ? (
-            <div className="reader-status">
+    <main className={MOUSE_CONTROL ? "reader reader-mouse" : "reader"} aria-label={title} data-page={pageIndex + 1}>
+      <div className="stage" ref={stageRef}>
+        {error || !pdf || !size ? (
+          <div className="reader-status" role="status">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img className="loader-mark" src="/brand/emblem.png" alt="" />
+            {error ? (
               <p>{error}</p>
-              <button className="btn btn-primary" onClick={() => setAttempt((a) => a + 1)}>
-                Try again
-              </button>
-            </div>
-          ) : !pdf || !size ? (
-            <div className="reader-status">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img className="loader-mark" src="/brand/emblem.png" alt="" />
-              <p>પુસ્તક ખુલી રહ્યું છે… Opening chapter</p>
+            ) : (
               <div className="progress">
                 <div style={{ width: `${Math.round(progress * 100)}%` }} />
               </div>
-            </div>
-          ) : (
-            <FlipBook
-              ref={bookRef}
-              key={`${size.width}x${size.height}`}
-              pdf={pdf}
-              pageWidth={size.width}
-              pageHeight={size.height}
-              startPage={pageIndex}
-              onFlip={onFlip}
-            />
-          )}
-        </div>
-
-        <button
-          className="nav-arrow"
-          onClick={() => bookRef.current?.next()}
-          disabled={!pdf || atEnd}
-          aria-label="Next page"
-        >
-          <svg viewBox="0 0 24 24" width="1em" height="1em" aria-hidden>
-            <path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
-      </div>
-
-      <footer className="reader-dock">
-        <div className="dock-group">
-          <Link href={`/book/${book.id}`} className="btn btn-secondary">
-            <span aria-hidden>←</span> Chapters
-          </Link>
-          <Link href="/" className="btn btn-secondary">
-            Home
-          </Link>
-        </div>
-        <div className="reader-title">
-          <span className="reader-chapter-title">{chapter.title}</span>
-          <span className="reader-book">
-            {book.title} · પ્રકરણ {chapter.number}
-          </span>
-        </div>
-        <div className="scrubber">
-          <span className="page-label">
-            {visible.length === 2 ? `${visible[0]}–${visible[1]}` : visible[0]} / {total}
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={Math.max(total - 1, 0)}
-            value={scrub ?? pageIndex}
-            disabled={!pdf}
-            aria-label="Jump to page"
-            onChange={(e) => setScrub(Number(e.target.value))}
-            onPointerUp={() => {
-              if (scrub !== null) bookRef.current?.goTo(scrub);
-              setScrub(null);
-            }}
-            onKeyUp={() => {
-              if (scrub !== null) bookRef.current?.goTo(scrub);
-              setScrub(null);
-            }}
+            )}
+          </div>
+        ) : (
+          <FlipBook
+            ref={bookRef}
+            key={`${size.width}x${size.height}`}
+            pdf={pdf}
+            pageWidth={size.width}
+            pageHeight={size.height}
+            startPage={pageIndex}
+            onFlip={onFlip}
           />
-        </div>
-        <div className="dock-group">
-          {prev && (
-            <Link href={`/read/${prev.id}`} className="btn btn-secondary" title={prev.title} aria-label="Previous chapter">
-              <span aria-hidden>‹</span> Prev
-            </Link>
-          )}
-          {next && (
-            <Link
-              href={`/read/${next.id}`}
-              className={`btn ${atEnd && pdf ? "btn-primary" : "btn-secondary"}`}
-              title={next.title}
-            >
-              Next <span aria-hidden>›</span>
-            </Link>
-          )}
-        </div>
-      </footer>
+        )}
+      </div>
     </main>
   );
 }

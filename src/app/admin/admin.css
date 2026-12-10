@@ -8,8 +8,26 @@
 .admin-brand .eyebrow-tag { font-size: 12px; }
 .admin-actions, .row { display: flex; gap: 10px; align-items: center; }
 .grow { flex: 1; }
-.admin-columns { display: grid; grid-template-columns: 320px 1fr; gap: 24px; align-items: start; }
-.admin-main { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+.admin-body { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+.admin-body .admin-error { margin: 0; }
+.admin-notice { margin: 0; padding: 12px 16px; border-radius: 12px; background: var(--sky); border: 1px solid var(--hairline); color: var(--ink); font-weight: 600; }
+.draft-list { list-style: none; margin: 0 0 18px; padding: 0; }
+.draft { display: flex; gap: 20px; align-items: flex-start; padding: 16px 0; border-bottom: 1px solid var(--hairline); }
+.draft-cover { flex: 0 0 96px; }
+.draft-cover img, .draft-cover span { display: block; width: 96px; border: 1px solid var(--hairline); border-radius: 4px; }
+.draft-cover span { aspect-ratio: 3 / 4.25; background: var(--mist); }
+.draft-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.draft-info p { margin: 0; overflow-wrap: anywhere; }
+.draft-info .bar { width: 100%; }
+.book-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 28px 24px; }
+.book-card { display: flex; flex-direction: column; gap: 10px; }
+.book-card-cover { aspect-ratio: 3 / 4.25; display: flex; align-items: center; justify-content: center; background: var(--mist); border-radius: 12px; overflow: hidden; }
+.book-card-cover img { width: 100%; height: 100%; object-fit: contain; }
+.book-card form { display: flex; flex-direction: column; gap: 8px; }
+.book-card p { margin: 0; font-size: 14px; }
+.book-card-actions { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.admin .book-card-actions .link { display: inline-flex; align-items: center; min-height: 44px; }
+.admin .link.danger { color: var(--coral-text); }
 .admin-card { background: var(--canvas); border: 1px solid var(--hairline); border-radius: 20px; padding: 28px; }
 .admin-card h2 { margin: 0 0 18px; font: 600 22px/1.25 var(--display); letter-spacing: -0.2px; color: var(--ink); }
 .admin-card h3 { margin: 24px 0 4px; font: 600 16px/1.4 var(--sans); color: var(--ink); }
@@ -28,21 +46,9 @@
 .admin-error button { background: none; border: 0; color: inherit; font-size: 20px; cursor: pointer; }
 .admin-error-inline { color: var(--coral-text); display: block; font-size: 14px; }
 
-.book-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.book-list button { width: 100%; text-align: left; padding: 12px 16px; border-radius: 12px; border: 1px solid var(--hairline); background: var(--canvas); color: var(--ink); cursor: pointer; display: flex; flex-direction: column; gap: 2px; font: 600 16px var(--sans); }
-.book-list button.active { border-color: var(--primary); background: var(--primary-tint); }
-.book-list small { color: var(--muted-64); font-weight: 400; font-size: 14px; }
-
-.book-editor { display: flex; gap: 28px; }
-.book-editor-cover { width: 140px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
-.book-editor-cover img { width: 140px; aspect-ratio: 3 / 4.25; object-fit: cover; border-radius: 8px; border: 1px solid var(--hairline); }
-.book-editor-cover > span { width: 140px; aspect-ratio: 3 / 4.25; border: 1.5px dashed var(--hairline); border-radius: 8px; display: flex; align-items: center; justify-content: center; background: var(--mist); }
-.book-editor-cover label { flex-direction: row; cursor: pointer; color: var(--primary-text); }
-
-.dropzone { border: 1.5px dashed #b9cfdc; border-radius: 20px; padding: 36px; text-align: center; cursor: pointer; margin-bottom: 20px; background: var(--mist); transition: border-color 0.15s, background 0.15s; }
-.dropzone.over, .dropzone:hover { border-color: var(--primary); background: var(--primary-tint); }
-.dropzone p { margin: 4px 0; }
-.dropzone strong { color: var(--ink); }
+.dropzone { border: 1.5px dashed #b9cfdc; border-radius: 20px; padding: 36px; text-align: center; margin-bottom: 20px; background: var(--mist); transition: border-color 0.15s, background 0.15s; }
+.dropzone.over { border-color: var(--primary); background: var(--primary-tint); }
+.dropzone p { margin: 10px 0 0; }
 
 .admin-table { width: 100%; border-collapse: collapse; margin-bottom: 18px; }
 .admin-table th { text-align: left; font: 600 12px/1.2 var(--sans); letter-spacing: 1.4px; text-transform: uppercase; color: var(--muted-48); padding: 8px; border-bottom: 1px solid var(--hairline); }
@@ -53,8 +59,43 @@
 .bar { width: 160px; height: 8px; border-radius: 8px; background: var(--hairline); overflow: hidden; }
 .bar > div { height: 100%; background: var(--primary); border-radius: 8px; transition: width 0.2s; }
 
-.admin-login { display: flex; align-items: center; justify-content: center; }
-.admin-login form { width: 400px; display: flex; flex-direction: column; align-items: stretch; gap: 16px; }
-.admin-login form > .brand-mark { align-self: flex-start; }
-.admin-login h1 { font: 600 30px/1.2 var(--display); letter-spacing: -0.4px; margin: 0; color: var(--ink); }
-.admin-login p { margin: -8px 0 4px; }
+/* ---------- sign in: navy brand panel beside a white form ---------- */
+.admin.admin-login { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); min-height: 100vh; min-height: 100dvh; padding: 0; background: var(--canvas); }
+.login-intro { display: flex; flex-direction: column; justify-content: center; gap: 16px; padding: 48px clamp(32px, 5vw, 80px); color: #fff; background: linear-gradient(135deg, #2c3796 0%, #1a2468 50%, #0f1d40 100%); }
+.login-intro h1 { margin: 0; color: #fff; font: 800 clamp(36px, 4.4vw, 60px)/1.05 var(--display); letter-spacing: -0.025em; }
+.login-intro p { margin: 0; max-width: 28ch; font-size: 19px; line-height: 1.6; }
+.login-intro a { margin-top: 24px; align-self: flex-start; color: var(--gold2); font-weight: 700; padding: 10px 0; }
+.login-panel { display: flex; align-items: center; justify-content: center; padding: 40px 24px; }
+.login-panel form { width: 100%; max-width: 400px; display: flex; flex-direction: column; gap: 18px; }
+.login-panel .brand-mark { align-self: flex-start; }
+.login-panel h2 { margin: 12px 0 2px; font: 700 28px/1.2 var(--display); letter-spacing: -0.02em; color: var(--ink); }
+.admin .login-panel .btn, .admin .login-panel input:not([type="file"]):not([type="range"]) { border-radius: 3px; }
+.admin .login-panel input:not([type="file"]):not([type="range"]) { height: 52px; border-radius: 3px; border: 2px solid #8fa8bc; }
+.admin .login-panel input:not([type="file"]):not([type="range"]):focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(26, 96, 152, 0.18); }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.password-field { position: relative; }
+.admin .password-field input:not([type="file"]):not([type="range"]) { padding-right: 84px; }
+.password-field button { position: absolute; top: 4px; right: 4px; bottom: 4px; min-width: 72px; border: 0; border-radius: 3px; background: transparent; color: var(--blue); font: 700 14px var(--sans); cursor: pointer; }
+.password-field button:hover { background: var(--sky); }
+.login-panel .admin-error { margin: 0; font-size: 15px; }
+.admin .login-panel .btn { min-height: 58px; font-size: 17px; margin-top: 4px; }
+
+/* file pickers match the theme's outline button */
+.admin input[type="file"]::file-selector-button { min-height: 44px; margin-right: 12px; padding: 0 16px; border: 0; border-radius: 3px; background: transparent; box-shadow: inset 0 0 0 2px var(--navy); color: var(--navy); font: 700 14px var(--sans); cursor: pointer; }
+.admin input[type="file"]::file-selector-button:hover { background: var(--navy); color: #fff; }
+
+@media (max-width: 1000px) {
+  .admin.admin-login { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  .login-intro { padding: 28px 24px; gap: 8px; }
+  .login-intro a { margin-top: 4px; }
+}
+@media (max-width: 640px) {
+  .admin:not(.admin-login) { padding: 16px; }
+  .admin-header { margin: -16px -16px 16px; padding: 12px 16px; height: auto; flex-wrap: wrap; gap: 12px; }
+  .admin-card { padding: 18px; overflow-x: auto; }
+  .book-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 12px; }
+}
+
+.admin .section-hint { margin: -8px 0 20px; }
+.book-card { justify-content: flex-start; }
+.admin .book-card .on-screen { display: flex; align-items: center; justify-content: center; min-height: 52px; border-radius: 3px; background: var(--navy); color: #fff; font: 700 15px var(--sans); }
