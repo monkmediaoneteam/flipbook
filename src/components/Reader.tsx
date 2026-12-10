@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
-import FlipBook, { type FlipBookHandle } from "./FlipBook";
+import FlipBook, { type FlipBookHandle, type Lone } from "./FlipBook";
 import { downloadChapter, openPdf } from "@/lib/pdf-client";
 import { HOLD_MS, HOLD_SLACK_PX, actionForDrag, actionForKey, createGestureGate, type GestureAction } from "@/lib/gestures";
 
@@ -31,6 +31,38 @@ function fitSpread(stageW: number, stageH: number, aspect: number) {
   return { width: Math.floor(w), height: Math.floor(h) };
 }
 
+type StripMode = "bands" | "sides" | "";
+
+/**
+ * Where the logo strips go and how big a lone page grows. An open spread keeps its size and the strips fill
+ * what it leaves (top/bottom or left/right). A lone page (closed cover, back page) grows to the larger of:
+ * strips top and bottom, or full height with the strips at its sides.
+ */
+function brandLayout(W: number, H: number, bookW: number, bookH: number, lone: Lone) {
+  const pw = bookW / 2;
+  const stripB = H * 0.11;
+  const fitB = Math.min((W * 0.96) / pw, (H - 2 * stripB - H * 0.03) / bookH);
+  let fitS = H / bookH;
+  let stripS = (W - pw * fitS) / 2;
+  if (stripS < W * 0.12) {
+    stripS = W * 0.12;
+    fitS = Math.min(fitS, (W - 2 * stripS) / pw);
+  }
+  const loneScale = Math.max(1, fitB, fitS);
+  if (lone) return fitS > fitB ? { mode: "sides" as StripMode, strip: stripS, loneScale } : { mode: "bands" as StripMode, strip: stripB, loneScale };
+  const band = (H - bookH) / 2;
+  const side = (W - bookW) / 2;
+  if (band >= 60) return { mode: "bands" as StripMode, strip: band, loneScale };
+  if (side >= 120) return { mode: "sides" as StripMode, strip: side, loneScale };
+  return { mode: "" as StripMode, strip: 0, loneScale };
+}
+
+const PARTNERS = [
+  ["education-dept", "Education Department, Government of Gujarat"],
+  ["i-hub", "i-Hub Gujarat"],
+  ["ssip", "SSIP"],
+] as const;
+
 /**
  * The projected screen: only the book, as large as the screen allows. It is controlled by air
  * gestures (see lib/gestures.ts), so there are no buttons, bars or pointer.
@@ -45,6 +77,8 @@ export default function Reader({ pdfInfo, title }: { pdfInfo: PdfInfo; title: st
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const [aspect, setAspect] = useState(pdfInfo.pageWidth / pdfInfo.pageHeight);
   const [pageIndex, setPageIndex] = useState(0);
+  const [stageBox, setStageBox] = useState<{ w: number; h: number } | null>(null);
+  const [lone, setLone] = useState<Lone>(null);
 
   // Download + open the PDF.
   useEffect(() => {
@@ -76,6 +110,7 @@ export default function Reader({ pdfInfo, title }: { pdfInfo: PdfInfo; title: st
     const stage = stageRef.current!;
     const measure = () => {
       const r = stage.getBoundingClientRect();
+      setStageBox((old) => (old && old.w === r.width && old.h === r.height ? old : { w: r.width, h: r.height }));
       setSize((old) => {
         const s = fitSpread(r.width, r.height, aspect);
         return old && old.width === s.width && old.height === s.height ? old : s;
@@ -165,8 +200,49 @@ export default function Reader({ pdfInfo, title }: { pdfInfo: PdfInfo; title: st
 
   const onFlip = useCallback((i: number) => setPageIndex(i), []);
 
+  const showing = !error && pdf && size;
+  const layout = showing && stageBox ? brandLayout(stageBox.w, stageBox.h, size.width * 2, size.height, lone) : null;
+  const mode = layout?.mode ?? "";
+  // When the strips move (cover opening or closing), the logos fade out, the strips move, the logos fade back in.
+  const [shownMode, setShownMode] = useState<StripMode>("");
+  const [swapping, setSwapping] = useState(false);
+  useEffect(() => {
+    if (mode === shownMode) return;
+    if (!shownMode || !mode) {
+      setShownMode(mode);
+      return;
+    }
+    setSwapping(true);
+    const t = window.setTimeout(() => {
+      setShownMode(mode);
+      window.setTimeout(() => setSwapping(false), 30);
+    }, 300);
+    return () => window.clearTimeout(t);
+  }, [mode, shownMode]);
+  const strip = layout?.strip ?? 0;
+
   return (
-    <main className={MOUSE_CONTROL ? "reader reader-mouse" : "reader"} aria-label={title} data-page={pageIndex + 1}>
+    <main
+      className={`${MOUSE_CONTROL ? "reader reader-mouse" : "reader"}${shownMode ? " reader-branded" : ""}`}
+      aria-label={title}
+      data-page={pageIndex + 1}
+      data-look="strips"
+      style={{ "--strip": `${strip}px`, "--lone-scale": (layout?.loneScale ?? 1).toFixed(3) } as React.CSSProperties}
+    >
+      <div className={`brand-strips ${shownMode}${swapping ? " swap" : ""}`} aria-hidden="true">
+        <div className="bs-strip bs-a">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img className="bs-wide" src="/brand/strip/startup-conclave.png" alt="" draggable={false} />
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img className="bs-tall" src="/brand/strip/startup-conclave-stacked.png" alt="" draggable={false} />
+        </div>
+        <div className="bs-strip bs-b">
+          {PARTNERS.map(([file, name]) => (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img key={file} src={`/brand/strip/${file}.png`} alt={name} draggable={false} />
+          ))}
+        </div>
+      </div>
       <div className="stage" ref={stageRef}>
         {error || !pdf || !size ? (
           <div className="reader-status" role="status">
@@ -189,6 +265,7 @@ export default function Reader({ pdfInfo, title }: { pdfInfo: PdfInfo; title: st
             pageHeight={size.height}
             startPage={pageIndex}
             onFlip={onFlip}
+            onLone={setLone}
           />
         )}
       </div>

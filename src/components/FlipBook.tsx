@@ -18,7 +18,11 @@ type Props = {
   pageHeight: number;
   startPage: number;
   onFlip(pageIndex: number): void;
+  /** Which page is showing on its own (closed cover, back page), or null for an open spread. */
+  onLone?(lone: Lone): void;
 };
+
+export type Lone = "cover" | "back" | null;
 
 /**
  * Two-page spread with a realistic page-turn (StPageFlip), driven through the handle. StPageFlip moves and removes DOM nodes itself, so the
@@ -26,13 +30,19 @@ type Props = {
  * Pages are rasterised lazily by pdf.js, nearest to the open spread first.
  */
 const FlipBook = forwardRef<FlipBookHandle, Props>(function FlipBook(
-  { pdf, pageWidth, pageHeight, startPage, onFlip },
+  { pdf, pageWidth, pageHeight, startPage, onFlip, onLone },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
   const flipRef = useRef<PageFlip | null>(null);
   const onFlipRef = useRef(onFlip);
   onFlipRef.current = onFlip;
+  const onLoneRef = useRef(onLone);
+  onLoneRef.current = onLone;
+  const setLone = (lone: Lone) => {
+    if (hostRef.current) hostRef.current.dataset.lone = lone ?? "";
+    onLoneRef.current?.(lone);
+  };
 
   /** A lone cover or last page fills only half the spread, so slide the book to keep it centred. */
   const centre = useCallback(
@@ -41,6 +51,7 @@ const FlipBook = forwardRef<FlipBookHandle, Props>(function FlipBook(
       const loneLast = !loneCover && pdf.numPages % 2 === 0 && index >= pdf.numPages - 1;
       const shift = loneCover ? -pageWidth / 2 : loneLast ? pageWidth / 2 : 0;
       if (hostRef.current) hostRef.current.style.transform = `translateX(${shift}px)`;
+      setLone(loneCover ? "cover" : loneLast ? "back" : null);
     },
     [pdf, pageWidth],
   );
@@ -135,7 +146,10 @@ const FlipBook = forwardRef<FlipBookHandle, Props>(function FlipBook(
       });
       // Open the spread while the page turns; settle on the new position once it lands.
       pf.on("changeState", (e) => {
-        if (e.data === "flipping") host.style.transform = "translateX(0)";
+        if (e.data === "flipping") {
+          host.style.transform = "translateX(0)";
+          setLone(null);
+        }
         else if (e.data === "read") centre(pf!.getCurrentPageIndex());
       });
       flipRef.current = pf;

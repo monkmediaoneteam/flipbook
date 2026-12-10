@@ -137,9 +137,44 @@ html.kiosk img { -webkit-user-drag: none; pointer-events: none; }
 .screen.center { align-items: center; justify-content: center; }
 .notice { text-align: center; max-width: 42rem; display: flex; flex-direction: column; align-items: center; gap: 1.4rem; }
 
-/* ---------- projected screen: only the book on the theme navy; no controls, no pointer ---------- */
-.reader { position: fixed; inset: 0; display: flex; padding: 2.5vh 2vw; background: radial-gradient(ellipse at 50% 45%, #2c3796 0%, #1a2468 48%, #0f1d40 100%); color: #fff; cursor: none; }
-.stage { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; }
+/* ---------- projected screen: the book edge to edge, event logos in the space it leaves; no controls, no pointer ---------- */
+.reader { position: fixed; inset: 0; display: flex; padding: 0; color: #fff; cursor: none;
+  background: radial-gradient(130% 100% at 50% 50%, #1052ab 0%, #0b3a86 38%, #08275f 72%, #061a45 100%); }
+/* faint emblem watermark while the book loads */
+.reader::before, .reader::after { content: ""; position: fixed; width: 80vh; height: 80vh; pointer-events: none;
+  background: url(/brand/strip/emblem-white.png) center / contain no-repeat; opacity: 0.045; }
+.reader::before { left: -28vh; top: -26vh; }
+.reader::after { right: -28vh; bottom: -26vh; transform: rotate(45deg); }
+/* cream behind the book once the logo strips are up, so nothing blue shows while they move */
+.reader.reader-branded { background: #fff7e3; }
+.reader.reader-branded::before, .reader.reader-branded::after { display: none; }
+.stage { position: relative; z-index: 1; flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; }
+
+/* logo strips: Startup Conclave on one, Education Department / i-Hub / SSIP on the other */
+.brand-strips { position: fixed; inset: 0; z-index: 0; pointer-events: none; opacity: 0; transition: opacity 0.3s ease; }
+.brand-strips.bands, .brand-strips.sides { opacity: 1; }
+.brand-strips img { display: block; object-fit: contain; }
+.bs-strip { position: absolute; display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(180deg, #fffbf1 0%, #fff4d8 100%); box-shadow: 0 0 3vh rgba(2, 12, 40, 0.35); }
+.bs-strip::after { content: ""; position: absolute; background: linear-gradient(90deg, #e87602 0 25%, #facb00 25% 50%, #1f8e9b 50% 75%, #0d469b 75% 100%); }
+.bs-strip > *, .bs-strip::after { transition: opacity 0.3s ease; }
+.brand-strips.swap .bs-strip > *, .brand-strips.swap .bs-strip::after { opacity: 0; }
+.brand-strips.bands .bs-tall, .brand-strips.sides .bs-wide { display: none; }
+.bands .bs-strip { left: 0; right: 0; height: var(--strip); }
+.bands .bs-a { top: 0; }
+.bands .bs-b { bottom: 0; gap: 6vw; }
+.bands .bs-a::after { left: 0; right: 0; bottom: 0; height: 4px; }
+.bands .bs-b::after { left: 0; right: 0; top: 0; height: 4px; }
+.bands .bs-a img { height: min(calc(var(--strip) * 0.72), 17vh); width: auto; max-width: 80vw; }
+.bands .bs-b img { height: min(calc(var(--strip) * 0.5), 11vh); width: auto; max-width: 24vw; }
+.sides .bs-strip { top: 0; bottom: 0; width: var(--strip); flex-direction: column; }
+.sides .bs-a { left: 0; }
+.sides .bs-b { right: 0; gap: 7vh; }
+.sides .bs-strip::after { top: 0; bottom: 0; width: 4px; background: linear-gradient(180deg, #e87602 0 25%, #facb00 25% 50%, #1f8e9b 50% 75%, #0d469b 75% 100%); }
+.sides .bs-a::after { right: 0; }
+.sides .bs-b::after { left: 0; }
+.sides .bs-a img { width: 78%; height: auto; max-height: 60vh; }
+.sides .bs-b img { width: 62%; height: auto; max-height: 14vh; }
 .reader-status { display: flex; flex-direction: column; align-items: center; gap: 1.4rem; font-size: 1.1rem; }
 .loader-mark { width: 5rem; height: 5rem; padding: 0.7rem; border-radius: 50%; background: #fff; object-fit: contain; animation: spin 2.4s linear infinite; }
 .progress { width: 30vw; height: 0.3rem; border-radius: 1rem; background: rgba(255, 255, 255, 0.25); overflow: hidden; }
@@ -150,8 +185,21 @@ html.kiosk img { -webkit-user-drag: none; pointer-events: none; }
 .reader.reader-mouse:active { cursor: grabbing; }
 
 /* flip-book pages */
-.flipbook-host { position: relative; filter: drop-shadow(0 0.8rem 1.8rem rgba(0, 0, 0, 0.55)); transition: transform 0.6s cubic-bezier(0.22, 1, 0.36, 1); }
-.pf-page { background: #fff; overflow: hidden; }
+/* No drop-shadow filter: it was repainted every frame and made the cover open stutter. Depth comes from the
+   paper and page-stack edges behind the pages instead. A lone page grows into the room it has. */
+.flipbook-host { position: relative; will-change: transform;
+  transition: transform 0.7s cubic-bezier(0.45, 0, 0.2, 1), scale 0.7s cubic-bezier(0.45, 0, 0.2, 1); }
+.flipbook-host[data-lone="cover"], .flipbook-host[data-lone="back"] { scale: var(--lone-scale, 1); }
+.flipbook-host::before, .flipbook-host::after { content: ""; position: absolute; top: 0; bottom: 0; z-index: -1;
+  background: #fbfaf6; transition: opacity 0.3s ease 0.45s; } /* appears as the turning page lands */
+.flipbook-host::before { left: 0; right: calc(50% - 6px);
+  box-shadow: -2px 2px 0 -1px #e7e5de, -4px 4px 0 -2px #d6d3ca, -6px 6px 0 -3px #c8c4ba, 0 2.4vh 5vh rgba(2, 12, 40, 0.55), 0 0.6vh 1.4vh rgba(2, 12, 40, 0.35); }
+.flipbook-host::after { right: 0; left: calc(50% - 6px);
+  box-shadow: 2px 2px 0 -1px #e7e5de, 4px 4px 0 -2px #d6d3ca, 6px 6px 0 -3px #c8c4ba, 0 2.4vh 5vh rgba(2, 12, 40, 0.55), 0 0.6vh 1.4vh rgba(2, 12, 40, 0.35); }
+.flipbook-host[data-lone="cover"]::before, .flipbook-host[data-lone="back"]::after { opacity: 0; transition: opacity 0.15s ease; }
+.flipbook-host[data-lone="cover"]::after { left: 50%; }
+.flipbook-host[data-lone="back"]::before { right: 50%; }
+.pf-page { background: #fff; overflow: hidden; box-shadow: inset 0 0 0 1px rgba(10, 20, 40, 0.05); }
 .pf-page img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: 0; transition: opacity 0.25s; }
 .pf-page.pf-ready img { opacity: 1; }
 .pf-page.pf-ready .pf-loading { display: none; }
@@ -160,9 +208,9 @@ html.kiosk img { -webkit-user-drag: none; pointer-events: none; }
 .pf-error .pf-loading span { animation: none; border-color: var(--coral); }
 @keyframes spin { to { transform: rotate(360deg); } }
 /* soft shading towards the spine */
-.pf-gutter { position: absolute; top: 0; bottom: 0; width: 8%; pointer-events: none; }
-.pf-right .pf-gutter { left: 0; background: linear-gradient(90deg, rgba(15,29,64,0.16), rgba(15,29,64,0)); }
-.pf-left .pf-gutter { right: 0; background: linear-gradient(270deg, rgba(15,29,64,0.16), rgba(15,29,64,0)); }
+.pf-gutter { position: absolute; top: 0; bottom: 0; width: 10%; pointer-events: none; }
+.pf-right .pf-gutter { left: 0; background: linear-gradient(90deg, rgba(8, 18, 40, 0.34) 0%, rgba(8, 18, 40, 0.14) 18%, rgba(8, 18, 40, 0.05) 50%, rgba(8, 18, 40, 0) 100%); }
+.pf-left .pf-gutter { right: 0; background: linear-gradient(270deg, rgba(8, 18, 40, 0.34) 0%, rgba(8, 18, 40, 0.14) 18%, rgba(8, 18, 40, 0.05) 50%, rgba(8, 18, 40, 0) 100%); }
 .pf-num { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
